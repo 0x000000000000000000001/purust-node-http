@@ -18,8 +18,8 @@ pub fn Test_Main_setTimeoutImpl() -> crate::UnknownType {
     })))
 }
 
-pub fn Test_Main_stdout() -> crate::UnknownType {
+pub fn Test_Main_stdout() -> Rc<Purs_Node_Stream::Stream> {
     let stream = Purs_Node_Stream::purust_writable_new();
     Purs_Node_Stream::purust_stream_set_write_fd(&stream, 1);
-    crate::Value::Class(Rc::new(stream))
+    stream
 }
