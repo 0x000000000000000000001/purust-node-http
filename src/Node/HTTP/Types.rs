@@ -43,6 +43,7 @@ fn bytes_value(bytes: Vec<u8>) -> crate::UnknownType {
 fn bytes_of(value: &crate::UnknownType) -> Vec<u8> {
     match value.resolve() {
         crate::Value::String(text) => purust_core::purust_string_to_utf8_lossy(text).into_bytes(),
+        crate::Value::SharedString(text) => purust_core::purust_string_to_utf8_lossy(text.as_str()).into_bytes(),
         _ => value
             .unwrap_class::<Rc<Purs_Node_Buffer_Immutable::ImmutableBuffer>>()
             .bytes(),

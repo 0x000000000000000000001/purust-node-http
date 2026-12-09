@@ -8,6 +8,7 @@ use Purs_Node_HTTP_Types::{
 fn url_text(value: &crate::UnknownType) -> Option<String> {
     match value.resolve() {
         crate::Value::String(text) => Some(text.clone()),
+        crate::Value::SharedString(text) => Some(text.as_str().to_owned()),
         _ => None,
     }
 }
