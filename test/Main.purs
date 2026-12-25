@@ -5,15 +5,17 @@ import Prelude
 import Data.Either (Either(..))
 import Data.Foldable (foldMap, for_)
 import Data.Maybe (Maybe(..), fromMaybe)
+import Data.String as String
 import Effect (Effect)
 import Effect.Aff (launchAff_, makeAff, nonCanceler)
 import Effect.Class (liftEffect)
 import Effect.Console (log, logShow)
+import Effect.Ref as Ref
 import Effect.Uncurried (EffectFn2)
 import Foreign.Object (lookup)
 import Node.Buffer as Buffer
 import Node.Encoding (Encoding(..))
-import Node.EventEmitter (once, once_)
+import Node.EventEmitter (on_, once, once_)
 import Node.HTTP as HTTP
 import Node.HTTP.ClientRequest as Client
 import Node.HTTP.IncomingMessage as IM
@@ -43,6 +45,8 @@ main = do
   testCookies
   testHttpsServer
   testHttps
+  testLargeContentLengthPost
+  testChunkedPostAndKeepAlive
 
 killServer :: forall transmissionType. HttpServer' transmissionType -> Effect Unit
 killServer s = do
@@ -349,4 +353,121 @@ testUpgrade = launchAff_ do
 
     end (OM.toWriteable $ Client.toOutgoingMessage reqWSUpgrade)
     pure nonCanceler
+
+repeatStr :: Int -> String -> String
+repeatStr n s = go n ""
+  where
+  go k acc
+    | k <= 0 = acc
+    | otherwise = go (k - 1) (acc <> s)
+
+-- | Verifies multi-packet Content-Length request body streaming (>200 KB) and
+-- | clean request stream completion (`endH`) on the server.
+testLargeContentLengthPost :: Effect Unit
+testLargeContentLengthPost = do
+  let payload = repeatStr 2048 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let expectedLen = String.length payload
+  server <- HTTP.createServer
+  server # once_ Server.requestH \req res -> do
+    totalRef <- Ref.new 0
+    let readable = IM.toReadable req
+    readable # on_ Stream.dataH \buf -> do
+      sz <- Buffer.size buf
+      Ref.modify_ (_ + sz) totalRef
+    readable # once_ Stream.endH do
+      got <- Ref.read totalRef
+      ServerResponse.setStatusCode 200 res
+      let om = ServerResponse.toOutgoingMessage res
+          out = OM.toWriteable om
+          reply = "len=" <> show got
+      OM.setHeader "Content-Type" "text/plain" om
+      OM.setHeader "Content-Length" (show (String.length reply)) om
+      void $ Stream.writeString out UTF8 reply
+      Stream.end out
+  let netServer = Server.toNetServer server
+  netServer # once_ NetServer.listeningH do
+    let opts =
+          { method: "POST"
+          , hostname: "localhost"
+          , port: 8084
+          , path: "/upload"
+          , headers: unsafeCoerce { "Content-Length": show expectedLen }
+          }
+    req <- HTTP.requestOpts opts
+    req # once_ Client.responseH \response -> do
+      assertEqual { expected: 200, actual: IM.statusCode response }
+      bodyRef <- Ref.new ""
+      let r = IM.toReadable response
+      r # on_ Stream.dataH \buf -> do
+        s <- Buffer.toString UTF8 buf
+        Ref.modify_ (_ <> s) bodyRef
+      r # once_ Stream.endH do
+        body <- Ref.read bodyRef
+        assertEqual { expected: "len=" <> show expectedLen, actual: body }
+        log ("testLargeContentLengthPost - received " <> body)
+        killServer server
+    let w = OM.toWriteable (Client.toOutgoingMessage req)
+    void $ Stream.writeString w UTF8 payload
+    Stream.end w
+  listenTcp netServer { host: "localhost", port: 8084 }
+
+-- | Verifies Transfer-Encoding: chunked request body decoding and HTTP/1.1
+-- | keep-alive connection reuse across two sequential requests on one socket.
+testChunkedPostAndKeepAlive :: Effect Unit
+testChunkedPostAndKeepAlive = do
+  reqCountRef <- Ref.new 0
+  server <- HTTP.createServer
+  server # on_ Server.requestH \req res -> do
+    n <- Ref.modify (_ + 1) reqCountRef
+    bodyRef <- Ref.new ""
+    let readable = IM.toReadable req
+    readable # on_ Stream.dataH \buf -> do
+      s <- Buffer.toString UTF8 buf
+      Ref.modify_ (_ <> s) bodyRef
+    readable # once_ Stream.endH do
+      body <- Ref.read bodyRef
+      ServerResponse.setStatusCode 200 res
+      let om = ServerResponse.toOutgoingMessage res
+          out = OM.toWriteable om
+          reply = "req#" <> show n <> ":" <> IM.url req <> ":" <> body
+      OM.setHeader "Content-Type" "text/plain" om
+      void $ Stream.writeString out UTF8 reply
+      Stream.end out
+  let netServer = Server.toNetServer server
+  netServer # once_ NetServer.listeningH do
+    sock <- Socket.createConnectionTCP { host: "localhost", port: 8085 }
+    let duplex = Socket.toDuplex sock
+    accRef <- Ref.new ""
+    stageRef <- Ref.new 1
+    sock # once_ Socket.readyH do
+      let req1 =
+            "POST /chunked HTTP/1.1\r\n"
+              <> "Host: localhost:8085\r\n"
+              <> "Transfer-Encoding: chunked\r\n"
+              <> "Connection: keep-alive\r\n\r\n"
+              <> "5\r\nhello\r\n"
+              <> "7\r\n-world!\r\n"
+              <> "0\r\n\r\n"
+      void $ Stream.writeString duplex UTF8 req1
+    duplex # on_ Stream.dataH \buf -> do
+      chunk <- Buffer.toString UTF8 buf
+      all <- Ref.modify (_ <> chunk) accRef
+      st <- Ref.read stageRef
+      if st == 1 && String.contains (String.Pattern "req#1:/chunked:hello-world!") all && String.contains (String.Pattern "0\r\n\r\n") all then do
+        Ref.write 2 stageRef
+        let req2 =
+              "POST /second HTTP/1.1\r\n"
+                <> "Host: localhost:8085\r\n"
+                <> "Content-Length: 4\r\n"
+                <> "Connection: close\r\n\r\n"
+                <> "ping"
+        void $ Stream.writeString duplex UTF8 req2
+      else if st == 2 && String.contains (String.Pattern "req#2:/second:ping") all then do
+        Ref.write 3 stageRef
+        log "testChunkedPostAndKeepAlive - chunked + keep-alive passed."
+        Stream.end duplex
+        killServer server
+      else
+        pure unit
+  listenTcp netServer { host: "localhost", port: 8085 }
 

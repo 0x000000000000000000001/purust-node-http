@@ -26,12 +26,26 @@ fn option_bytes(options: &crate::UnknownType, key: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn tls_acceptor(options: &crate::UnknownType) -> Option<Rc<native_tls::TlsAcceptor>> {
-    let key = option_bytes(options, "key")?;
-    let cert = option_bytes(options, "cert")?;
-    let identity = native_tls::Identity::from_pkcs8(&cert, &key).ok()?;
-    let acceptor = native_tls::TlsAcceptor::new(identity).ok()?;
-    Some(Rc::new(acceptor))
+fn tls_acceptor(options: &crate::UnknownType) -> Option<Purs_Node_Net_Types::TlsAcceptor> {
+    use rustls_pki_types::pem::PemObject;
+    let key_bytes = option_bytes(options, "key")?;
+    let cert_bytes = option_bytes(options, "cert")?;
+    let certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+        rustls_pki_types::CertificateDer::pem_slice_iter(&cert_bytes)
+            .filter_map(|r| r.ok())
+            .collect();
+    if certs.is_empty() {
+        return None;
+    }
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(&key_bytes).ok()?;
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .ok()?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .ok()?;
+    Some(std::sync::Arc::new(config))
 }
 
 pub fn Node_HTTPS_createSecureServer() -> crate::UnknownType {
