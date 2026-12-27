@@ -11,7 +11,7 @@ import Effect.Aff (launchAff_, makeAff, nonCanceler)
 import Effect.Class (liftEffect)
 import Effect.Console (log, logShow)
 import Effect.Ref as Ref
-import Effect.Uncurried (EffectFn2)
+import Effect.Uncurried (EffectFn2, runEffectFn2)
 import Foreign.Object (lookup)
 import Node.Buffer as Buffer
 import Node.Encoding (Encoding(..))
@@ -47,6 +47,7 @@ main = do
   testHttps
   testLargeContentLengthPost
   testLargePipeEchoPost
+  testSlowSenderPipeEchoPost
   testChunkedPostAndKeepAlive
 
 killServer :: forall transmissionType. HttpServer' transmissionType -> Effect Unit
@@ -468,6 +469,68 @@ testLargePipeEchoPost = do
     void $ Stream.writeString w UTF8 payload
     Stream.end w
   listenTcp netServer { host: "localhost", port: 8086 }
+
+-- | Verifies a 2 MiB rate-limited (~1 MB/s) HTTP POST echoed through `Stream.pipe`:
+-- | slow senders reliably triggered prefix duplication / premature EOF races before v1.3.1.
+testSlowSenderPipeEchoPost :: Effect Unit
+testSlowSenderPipeEchoPost = do
+  let totalChunks = 64
+  let chunkBody = repeatStr 128 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" -- 8192 bytes
+  let pad2 n = if n < 10 then "0" <> show n else show n
+  let mkChunk i =
+        -- Exact 32,768 bytes (32 KiB) per chunk with a unique 16-byte header tag.
+        let tag = "CHUNK[" <> pad2 i <> "]======:"
+            tail32k = String.drop 16 chunkBody <> chunkBody <> chunkBody <> chunkBody
+        in tag <> tail32k
+  let buildExpected i acc =
+        if i >= totalChunks then acc
+        else buildExpected (i + 1) (acc <> mkChunk i)
+  let expected = buildExpected 0 ""
+  let expectedLen = String.length expected
+  assertEqual { expected: 2097152, actual: expectedLen }
+  server <- HTTP.createServer
+  server # once_ Server.requestH \req res -> do
+    ServerResponse.setStatusCode 200 res
+    let om = ServerResponse.toOutgoingMessage res
+    OM.setHeader "Content-Type" "application/octet-stream" om
+    void $ pipe (IM.toReadable req) (OM.toWriteable om)
+  let netServer = Server.toNetServer server
+  netServer # once_ NetServer.listeningH do
+    let opts =
+          { method: "POST"
+          , hostname: "localhost"
+          , port: 8087
+          , path: "/pipe-echo-slow"
+          , headers: unsafeCoerce { "Content-Length": show expectedLen }
+          }
+    req <- HTTP.requestOpts opts
+    req # once_ Client.responseH \response -> do
+      assertEqual { expected: 200, actual: IM.statusCode response }
+      lenRef <- Ref.new 0
+      partsRef <- Ref.new ""
+      let r = IM.toReadable response
+      r # on_ Stream.dataH \buf -> do
+        sz <- Buffer.size buf
+        Ref.modify_ (_ + sz) lenRef
+        s <- Buffer.toString UTF8 buf
+        Ref.modify_ (_ <> s) partsRef
+      r # once_ Stream.endH do
+        gotLen <- Ref.read lenRef
+        got <- Ref.read partsRef
+        assertEqual { expected: expectedLen, actual: gotLen }
+        assertEqual { expected: String.take 64 expected, actual: String.take 64 got }
+        assertEqual { expected: String.drop (expectedLen - 64) expected, actual: String.drop (gotLen - 64) got }
+        assertEqual { expected: true, actual: got == expected }
+        log ("testSlowSenderPipeEchoPost - echoed exact " <> show gotLen <> " bytes at ~1 MB/s")
+        killServer server
+    let w = OM.toWriteable (Client.toOutgoingMessage req)
+    let sendNext i =
+          if i >= totalChunks then Stream.end w
+          else do
+            void $ Stream.writeString w UTF8 (mkChunk i)
+            runEffectFn2 setTimeoutImpl 32 (sendNext (i + 1))
+    sendNext 0
+  listenTcp netServer { host: "localhost", port: 8087 }
 
 -- | Verifies Transfer-Encoding: chunked request body decoding and HTTP/1.1
 -- | keep-alive connection reuse across two sequential requests on one socket.

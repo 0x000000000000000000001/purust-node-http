@@ -8,9 +8,10 @@ pub fn Test_Main_setTimeoutImpl() -> crate::UnknownType {
             crate::Value::Number(value) => *value as i64,
             _ => 0,
         };
+        let queue = Purs_Node_Net_Types::queue_value();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(milliseconds.max(0) as u64));
-            Purs_Node_Net_Types::deliver(&Purs_Node_Net_Types::queue_value(), move || {
+            Purs_Node_Net_Types::deliver(&queue, move || {
                 action.unwrap_func1()(crate::Value::Unit);
             });
         });
