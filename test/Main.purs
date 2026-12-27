@@ -46,6 +46,7 @@ main = do
   testHttpsServer
   testHttps
   testLargeContentLengthPost
+  testLargePipeEchoPost
   testChunkedPostAndKeepAlive
 
 killServer :: forall transmissionType. HttpServer' transmissionType -> Effect Unit
@@ -410,6 +411,63 @@ testLargeContentLengthPost = do
     void $ Stream.writeString w UTF8 payload
     Stream.end w
   listenTcp netServer { host: "localhost", port: 8084 }
+
+-- | Verifies multi-megabyte HTTP POST echoed directly via `Stream.pipe`:
+-- | ensures flowing chunks are forwarded once in strict FIFO order without
+-- | replaying a duplicated prefix when the deferred pipe drain fires.
+testLargePipeEchoPost :: Effect Unit
+testLargePipeEchoPost = do
+  let block = repeatStr 64 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  -- 2 MiB payload with distinct head/tail markers so any prefix duplication fails immediately.
+  let payload = "HEAD_MARKER:" <> repeatStr 512 block <> ":TAIL_MARKER"
+  let expectedLen = String.length payload
+  server <- HTTP.createServer
+  server # once_ Server.requestH \req res -> do
+    ServerResponse.setStatusCode 200 res
+    let om = ServerResponse.toOutgoingMessage res
+    OM.setHeader "Content-Type" "application/octet-stream" om
+    void $ pipe (IM.toReadable req) (OM.toWriteable om)
+  let netServer = Server.toNetServer server
+  netServer # once_ NetServer.listeningH do
+    let opts =
+          { method: "POST"
+          , hostname: "localhost"
+          , port: 8086
+          , path: "/pipe-echo"
+          , headers: unsafeCoerce { "Content-Length": show expectedLen }
+          }
+    req <- HTTP.requestOpts opts
+    req # once_ Client.responseH \response -> do
+      assertEqual { expected: 200, actual: IM.statusCode response }
+      lenRef <- Ref.new 0
+      headRef <- Ref.new ""
+      tailRef <- Ref.new ""
+      let r = IM.toReadable response
+      r # on_ Stream.dataH \buf -> do
+        sz <- Buffer.size buf
+        prevLen <- Ref.read lenRef
+        Ref.modify_ (_ + sz) lenRef
+        s <- Buffer.toString UTF8 buf
+        when (prevLen < 32) do
+          Ref.modify_ (\h -> String.take 32 (h <> s)) headRef
+        Ref.modify_ (\t ->
+          let combined = t <> s
+              n = String.length combined
+          in if n > 32 then String.drop (n - 32) combined else combined
+        ) tailRef
+      r # once_ Stream.endH do
+        gotLen <- Ref.read lenRef
+        gotHead <- Ref.read headRef
+        gotTail <- Ref.read tailRef
+        assertEqual { expected: expectedLen, actual: gotLen }
+        assertEqual { expected: String.take 32 payload, actual: gotHead }
+        assertEqual { expected: String.drop (expectedLen - 32) payload, actual: gotTail }
+        log ("testLargePipeEchoPost - echoed exact " <> show gotLen <> " bytes")
+        killServer server
+    let w = OM.toWriteable (Client.toOutgoingMessage req)
+    void $ Stream.writeString w UTF8 payload
+    Stream.end w
+  listenTcp netServer { host: "localhost", port: 8086 }
 
 -- | Verifies Transfer-Encoding: chunked request body decoding and HTTP/1.1
 -- | keep-alive connection reuse across two sequential requests on one socket.

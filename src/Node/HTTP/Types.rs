@@ -788,8 +788,16 @@ pub fn client_request_new(plan: RequestPlan) -> Rc<ClientRequest> {
     }
     let request_for_end = request.clone();
     register_native_listener(&socket, "end", move |_| {
-        if let Some(response) = client_response(&request_for_end) {
-            Purs_Node_Stream::purust_stream_end(&response);
+        let (response, queue) = {
+            let state = outgoing_state(&request_for_end);
+            let state = state.lock().unwrap();
+            (state.response.clone(), state.queue.clone())
+        };
+        if let Some(response) = response {
+            deliver(&queue, move || {
+                incoming_state(&response).lock().unwrap().complete = true;
+                Purs_Node_Stream::purust_stream_end(&response);
+            });
         }
     });
     let request_for_error = request.clone();
@@ -1002,6 +1010,7 @@ fn server_connection(server: Rc<HttpServer>, socket: Rc<Socket>) {
     register_native_listener(&socket, "data", move |chunk| {
         server_ingest(server_for_data.clone(), socket_for_data.clone(), &bytes_of(&chunk));
     });
+    let server_for_end = server.clone();
     let socket_for_end = socket.clone();
     register_native_listener(&socket, "end", move |_| {
         let active = {
@@ -1010,7 +1019,11 @@ fn server_connection(server: Rc<HttpServer>, socket: Rc<Socket>) {
             state.active.take()
         };
         if let Some(active) = active {
-            Purs_Node_Stream::purust_stream_end(&active.request);
+            let queue = http_server_state(&server_for_end).lock().unwrap().queue.clone();
+            deliver(&queue, move || {
+                incoming_state(&active.request).lock().unwrap().complete = true;
+                Purs_Node_Stream::purust_stream_end(&active.request);
+            });
         }
     });
     // The client may have sent its request before this listener was attached.
